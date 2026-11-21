@@ -97,12 +97,21 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       delay: z.number().positive().min(0).max(60)
     },
     implementation: async ({ strength, duration, reps, delay }) => {
-        const request = { strength, duration, reps };
-        request.time = Date.now() + delay * 1000;
-                console.log(`Queueed: strength ${request.strength}, duration ${request.duration}, repetition ${request.reps}, time ${request.time}`);
+      let lastEndTime = Date.now() + delay * 1000;
+
+      for (let i = 0; i < reps; i++) {
+        const request: VibrateRequest = {
+          strength,
+          duration,
+          time: lastEndTime,
+        };
+        console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}`);
         queue.push(request);
-        return 'queued';
-    }
+        lastEndTime += 1000 * duration + 100; // Schedule next at end of this run + 100ms gap
+      });
+
+      return "queued";
+    },
 
   });
 
@@ -113,7 +122,6 @@ export async function toolsProvider(ctl: ToolsProviderController) {
 interface VibrateRequest {
   strength: number;
   duration: number;
-  reps: number;
   time: number;
 }
 
@@ -140,13 +148,11 @@ async function startWorker() {
             await delay(request.time - now);
         }
 
-        for (; request.reps > 0; --request.reps) {
-            await device?.runOutput(DeviceOutput.Vibrate.percent((request.strength / 100)));
-            await delay(1000 * request.duration);
-            console.log('done');
-            await delay(20);
-            device?.stop();
-        }
+       
+       await device?.runOutput(DeviceOutput.Vibrate.percent((request.strength / 100)));
+       await delay(1000 * request.duration);
+       console.log('done');
+       device?.stop();
     }
 }
 
