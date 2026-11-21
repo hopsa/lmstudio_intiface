@@ -34,7 +34,7 @@ function delay(ms: number): Promise<void> {
 async function main(): Promise<void> {
   // Create a client with your application's name.
   // This name will be shown in Intiface Central.
-  const client = new ButtplugClient('LMstudio intiface');
+  const client = new ButtplugClient('LMStudio Intiface');
 
   try {
     // Create a connector to the server. Default port for Intiface Central is 12345.
@@ -49,8 +49,9 @@ async function main(): Promise<void> {
     console.log('Connected! Check Intiface Central for the client name.');
 
     while (client.devices.size === 0) {
-      console.log('No devices found. Retry...');
+      //delay must be awaited here or requests to the server get spammed
       await delay(5000);
+      console.log('No devices found. Retry...');
     }
 
     device = client.devices.values().next()!.value;
@@ -65,7 +66,7 @@ async function main(): Promise<void> {
       console.log(
         'Make sure Intiface Central is running and the server is started.'
       );
-    } else if (e instanceof ButplugInitError) {
+    } else if (e instanceof ButtplugInitError) {
       // Client/server version mismatch - need to upgrade one or the other
       console.log(`Handshake failed: ${e.message}`);
       console.log('Client and server versions may be incompatible.');
@@ -80,8 +81,8 @@ async function main(): Promise<void> {
   //await waitForEnter('Press Enter to exit...');
 }
 
+//main() must be called on load
 main().catch(console.error);
-
 
 export async function toolsProvider(ctl: ToolsProviderController) {
   const runVibeTool = tool({
@@ -95,8 +96,11 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       reps: z.number().int().min(1).max(20).default(1),
       delay: z.number().positive().min(0).max(60)
     },
-    implementation: async ({ strength, duration, reps }) => {
-        queue.push({ strength, duration, reps, delay });
+    implementation: async ({ strength, duration, reps, delay }) => {
+        const request = { strength, duration, reps };
+        request.time = Date.now() + delay * 1000;
+                console.log(`Queueed: strength ${request.strength}, duration ${request.duration}, repetition ${request.reps}, time ${request.time}`);
+        queue.push(request);
         return 'queued';
     }
 
@@ -110,23 +114,30 @@ interface VibrateRequest {
   strength: number;
   duration: number;
   reps: number;
-  delay: number;
+  time: number;
 }
 
 const queue: VibrateRequest[] = [];
 
 async function startWorker() {
     while (true) {
-        const request = queue.shift();
-        if (!request) {
+        if (queue.length === 0) {
             await delay(100); // Non-blocking sleep when empty
             continue;
         }
-        
+
+        // Sort by time and take the earliest valid request
+        queue.sort((a, b) => a.time - b.time);
+        const request = queue.shift();
+
+        if (!request) continue;
+
         console.log(`Processing: strength ${request.strength}, duration ${request.duration}, repetition ${request.reps}`);
-        
-        for (; request.delay > 0; request.delay-=0.1) {
-             await delay(1000/10);
+
+        // Wait for the scheduled start time if necessary
+        const now = Date.now();
+        if (request.time > now) {
+            await delay(request.time - now);
         }
 
         for (; request.reps > 0; --request.reps) {
@@ -138,4 +149,5 @@ async function startWorker() {
         }
     }
 }
+
 
