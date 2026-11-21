@@ -23,7 +23,13 @@ import {
   InputType,
 } from 'buttplug';
 import * as readline from 'readline';
-import { PriorityQueue } from 'priority-queue-typescript';
+import {
+  PriorityQueue,
+  MinPriorityQueue,
+  MaxPriorityQueue,
+  ICompare,
+  IGetCompareValue,
+} from '@datastructures-js/priority-queue';
 let device = null;
 
 function delay(ms: number): Promise<void> {
@@ -97,7 +103,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       strength: z.number().int().min(1).max(100),
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1),
-      delay: z.number().positive().min(0).max(60)
+      delay: z.number().gte(0).min(0).max(60)
     },
     implementation: async ({ strength, duration, reps, delay }) => {
       let lastEndTime = Date.now() + delay * 1000;
@@ -109,7 +115,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
           time: lastEndTime,
         };
         console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}`);
-        queue.add(request); // Use enqueue instead of push
+        queue.enqueue(request); // Use enqueue instead of push
         lastEndTime += 1000 * duration + 100; // Schedule next at end of this run + 100ms gap
       };
 
@@ -142,12 +148,19 @@ interface VibrateRequest {
 
 async function startWorker() {
     while (true) {
-        if (queue.empty()) { //is a priority queue, use empty()
+        if (queue.isEmpty()) { //is a priority queue, use empty()
             await delay(100); // Non-blocking sleep when empty
             continue;
         }
-
-        const request = queue.poll();
+        
+        console.log(queue.toArray())
+        
+        // Remove already expired items from the head of the priority queue
+        while (!queue.isEmpty() && queue.front().time <= Date.now()) {
+          console.log(`removing expired item`);
+          queue.dequeue();
+        }
+        const request = queue.dequeue();
 
         if (!request) continue;
 
