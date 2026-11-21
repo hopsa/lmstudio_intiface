@@ -23,7 +23,7 @@ import {
   InputType,
 } from 'buttplug';
 import * as readline from 'readline';
-
+import { PriorityQueue } from 'priority-queue-typescript';
 let device = null;
 
 function delay(ms: number): Promise<void> {
@@ -81,6 +81,9 @@ async function main(): Promise<void> {
   //await waitForEnter('Press Enter to exit...');
 }
 
+
+const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
+
 //main() must be called on load
 main().catch(console.error);
 
@@ -106,16 +109,28 @@ export async function toolsProvider(ctl: ToolsProviderController) {
           time: lastEndTime,
         };
         console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}`);
-        queue.push(request);
+        queue.add(request); // Use enqueue instead of push
         lastEndTime += 1000 * duration + 100; // Schedule next at end of this run + 100ms gap
-      });
+      };
 
       return "queued";
     },
 
   });
+  
+  const getCurrentQueueTool = tool({
+    name: "getCurrentQueue",
+    description: text`Returns the current state of the vibration queue and the current time.`,
+    parameters: {},
+    implementation: async () => {
+      return {
+        queue: queue.toArray(),
+        now: Date.now(),
+      };
+    },
+  });
 
-  return [runVibeTool];
+  return [runVibeTool, getCurrentQueueTool];
 }
 
 
@@ -125,22 +140,18 @@ interface VibrateRequest {
   time: number;
 }
 
-const queue: VibrateRequest[] = [];
-
 async function startWorker() {
     while (true) {
-        if (queue.length === 0) {
+        if (queue.empty()) { //is a priority queue, use empty()
             await delay(100); // Non-blocking sleep when empty
             continue;
         }
 
-        // Sort by time and take the earliest valid request
-        queue.sort((a, b) => a.time - b.time);
-        const request = queue.shift();
+        const request = queue.poll();
 
         if (!request) continue;
 
-        console.log(`Processing: strength ${request.strength}, duration ${request.duration}, repetition ${request.reps}`);
+        console.log(`Processing: strength ${request.strength}, duration ${request.duration}}`);
 
         // Wait for the scheduled start time if necessary
         const now = Date.now();
