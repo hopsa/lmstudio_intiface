@@ -24,17 +24,17 @@ import {
 } from 'buttplug';
 import * as readline from 'readline';
 
-let  device= null
+let device = null;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
- }
+}
 
 
 async function main(): Promise<void> {
   // Create a client with your application's name.
   // This name will be shown in Intiface Central.
-  const client = new ButtplugClient('Connection Example');
+  const client = new ButtplugClient('LMstudio intiface');
 
   try {
     // Create a connector to the server. Default port for Intiface Central is 12345.
@@ -47,21 +47,17 @@ async function main(): Promise<void> {
 
     // We're connected!
     console.log('Connected! Check Intiface Central for the client name.');
-    //await waitForEnter('Press Enter to disconnect...');
 
-    // Check if we have any devices
-    while( client.devices.size === 0) {
-      delay(5000)
-      console.log('No devices found. Retry...');  
+    while (client.devices.size === 0) {
+      console.log('No devices found. Retry...');
+      await delay(5000);
     }
-        
-    // Get the first device
-    device= client.devices.values().next().value!;
+
+    device = client.devices.values().next()!.value;
     console.log(`\nUsing device: ${device.name}`);
 
-    // Disconnect cleanly
-    //await client.disconnect();
-    //console.log('Disconnected.');
+    // Start worker in background
+    startWorker().catch(err => console.error("Worker error:", err));
   } catch (e) {
     if (e instanceof ButtplugClientConnectorException) {
       // Connection failed - server not running, wrong address, network issues, etc.
@@ -69,7 +65,7 @@ async function main(): Promise<void> {
       console.log(
         'Make sure Intiface Central is running and the server is started.'
       );
-    } else if (e instanceof ButtplugInitError) {
+    } else if (e instanceof ButplugInitError) {
       // Client/server version mismatch - need to upgrade one or the other
       console.log(`Handshake failed: ${e.message}`);
       console.log('Client and server versions may be incompatible.');
@@ -101,20 +97,42 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1)
     },
-    implementation: async ({ strength, duration , reps}) => {
-            
-            console.log(`got command str ${strength} dur ${duration} rep ${reps}`);
-            for(;reps>0;reps--) {
-              await device.runOutput(DeviceOutput.Vibrate.percent(strength/100));
-              await delay(1000*duration);
-              console.log(`done`);
-              await delay(20);
-              await device.stop();
-            }
-            return 'success';
+    implementation: async ({ strength, duration, reps }) => {
+        queue.push({ strength, duration, reps });
+        return 'queued';
     }
-      
+
   });
 
   return [runVibeTool];
 }
+
+
+interface VibrateRequest {
+  strength: number;
+  duration: number;
+  reps: number;
+}
+
+const queue: VibrateRequest[] = [];
+
+async function startWorker() {
+    while (true) {
+        const request = queue.shift();
+        if (!request) {
+            await delay(100); // Non-blocking sleep when empty
+            continue;
+        }
+
+        console.log(`Processing: strength ${request.strength}, duration ${request.duration}`);
+
+        for (; request.reps > 0; --request.reps) {
+            await device?.runOutput(DeviceOutput.Vibrate.percent((request.strength / 100)));
+            await delay(1000 * request.duration);
+            console.log('done');
+            await delay(20);
+            device?.stop();
+        }
+    }
+}
+
