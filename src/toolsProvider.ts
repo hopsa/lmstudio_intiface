@@ -98,6 +98,9 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     name: "vibrate",
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
+      A call  to this will go into a queue. You can query the state of the queue with the other getCurrentQueue tool.
+      Keep in mind the timer for the delay starts the moment the tool call is performed.
+      To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
     `,
     parameters: {
       strength: z.number().int().min(1).max(100),
