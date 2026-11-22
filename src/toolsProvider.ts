@@ -158,8 +158,8 @@ async function startWorker() {
         
         console.log(queue.toArray())
         
-        // Remove already expired items from the head of the priority queue
-        while (!queue.isEmpty() && queue.front().time <= Date.now()) {
+        // Remove long expired items from the head of the priority queue
+        while (!queue.isEmpty() && queue.front().time+10000 <= Date.now()) {
           console.log(`removing expired item`);
           queue.dequeue();
         }
