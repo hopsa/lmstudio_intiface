@@ -13,34 +13,154 @@ import { z } from "zod";
 
 import {
   ButtplugClient,
+  OutputType,
+  InputType,
   ButtplugNodeWebsocketClientConnector,
   ButtplugClientConnectorException,
   ButtplugError,
   ButtplugInitError,
-    ButtplugClientDevice,
+  ButtplugClientDevice,
   DeviceOutput,
-  OutputType,
-  InputType,
 } from 'buttplug';
-import * as readline from 'readline';
-import {
-  PriorityQueue,
-  MinPriorityQueue,
-  MaxPriorityQueue,
-  ICompare,
-  IGetCompareValue,
-} from '@datastructures-js/priority-queue';
-let device = null;
+import { PriorityQueue } from '@datastructures-js/priority-queue';
+
+// The client that is currently active.
+let buttplugClient: ButtplugClient |null = null;
+
+// The device that is currently active. `null` means "no usable device right now"
+// (either none was ever found, or the previous one disconnected and discovery
+// has not found a replacement yet). Both the worker and the tools read this.
+let currentDevice: ButtplugClientDevice | null = null;
+
+// Vibration-capable features of currentDevice, in feature order.
+// `any` on purpose: we don't import the feature class type here; the only
+// member we ever call on it is runOutput(cmd). Refreshed on every attach/detach.
+let currentVibeFeatures: any[] = [];
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const DISCOVERY_POLL_MS = 1000;
+
+// Returns the first connected vibration capable device, or null if none.
+function pickDevice(client: ButtplugClient): ButtplugClientDevice | null {
+  let chosen: ButtplugClientDevice | null = null;
+  client.devices.forEach((d) => {
+    if (chosen === null && d.hasOutput(OutputType.Vibrate)) {
+      chosen = d;
+    }
+  });
+  return chosen; // null until a vibration-capable device is connected
+}
+
+// True while `dev` is still one of the client's connected devices.
+function deviceStillConnected(client: ButtplugClient, dev: ButtplugClientDevice): boolean {
+  let found = false;
+  client.devices.forEach((d) => { if (d === dev) found = true; });
+  return found;
+}
+
+// Resolves once at least one device is available on the server.
+async function waitForDevice(client: ButtplugClient): Promise<ButtplugClientDevice> {
+  for (;;) {
+    const dev = pickDevice(client);
+    if (dev) return dev;
+    console.log('No devices found. Waiting...');
+    await delay(DISCOVERY_POLL_MS);
+  }
+}
+
+// Resolves once the given device is no longer connected.
+async function waitUntilDisconnected(client: ButtplugClient, dev: ButtplugClientDevice): Promise<void> {
+  for (;;) {
+    if (!deviceStillConnected(client, dev)) return;
+    await delay(DISCOVERY_POLL_MS);
+  }
+}
+
+interface VibrateRequest {
+  strength: number;
+  duration: number;
+  time: number;
+  mode: number;
+}
+
+const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
+
+async function startWorker(): Promise<void> {
+  while (true) {
+    if (queue.isEmpty()) { //is a priority queue, use isEmpty()
+      await delay(100); // Non-blocking sleep when empty
+      continue;
+    }
+
+    console.log(queue.toArray());
+
+    // Remove long expired items from the head of the priority queue
+    while (!queue.isEmpty() && ((queue.front()?.time)??0) + 10000 <= Date.now()) {
+      console.log('removing expired item');
+      queue.dequeue();
+    }
+
+    const request = queue.dequeue();
+    if (!request) continue;
+
+    // Wait for the scheduled start time if necessary
+    const now = Date.now();
+    if (request.time > now) {
+      await delay(request.time - now);
+    }
+
+    // Snapshot: the device may have disconnected while we were waiting.
+    const dev = currentDevice;
+    if (!dev) {
+      console.log('Dropping request: no device connected at execution time.');
+      continue;
+    }
+
+    // Resolve a targeted mode against the features attached with the device.
+    // Positions are 1-based into currentVibeFeatures (feature order). null = all.
+    let feat: any = null;
+    if (request.mode > 0) {
+      feat = currentVibeFeatures[request.mode - 1];
+      if (!feat) {
+        console.log(`Dropping request: mode ${request.mode} unavailable (${currentVibeFeatures.length} vibrate feature(s) attached).`);
+        continue;
+      }
+    }
+    
+
+    try {
+      const cmd = DeviceOutput.Vibrate.percent(request.strength / 100);
+      console.log(`Processing: strength ${request.strength}, duration ${request.duration}, mode ${request.mode === 0 ? 'all' : request.mode}`);
+      if (feat === null) {
+        // Default path, unchanged: device-level runOutput fans out to every vibrate feature.
+        await dev.runOutput(cmd);
+      } else {
+        // Targeted mode: drive only the selected motor
+        await feat.runOutput(cmd);
+      }
+      await delay(1000 * request.duration);
+      console.log('done');
+      dev.stop();
+    } catch (e) {
+      // The device went away mid-command. Swallow the error so the worker keeps
+      // running; main()'s discovery loop will re-attach a new device on its own.
+      if (e instanceof ButtplugError) {
+        console.error(`Buttplug error while vibrating (${e.message}). Dropping request.`);
+      } else {
+        console.error('Unexpected worker error:', e);
+      }
+    }
+  }
+}
 
 async function main(): Promise<void> {
   // Create a client with your application's name.
   // This name will be shown in Intiface Central.
   const client = new ButtplugClient('LMStudio Intiface');
+  buttplugClient = client; //share
 
   try {
     // Create a connector to the server. Default port for Intiface Central is 12345.
@@ -54,17 +174,38 @@ async function main(): Promise<void> {
     // We're connected!
     console.log('Connected! Check Intiface Central for the client name.');
 
-    while (client.devices.size === 0) {
-      //delay must be awaited here or requests to the server get spammed
-      await delay(5000);
-      console.log('No devices found. Retry...');
+    // Log connect/disconnect events as they happen (subscribed once only).
+    client.on('deviceready', (d: ButtplugClientDevice) => {
+      console.log(`Device ready: ${d.name}`);
+    });
+    client.on('devicedisconnected', (d: ButtplugClientDevice) => {
+      console.log(`Device disconnected: ${d.name}`);
+    });
+
+    // Start worker in background. It never throws; it reads currentDevice.
+    startWorker().catch((err) => console.error("Worker error:", err));
+
+    // Device discovery loop: whenever the active device goes away we fall through
+    // here again, wait for a (possibly new) device to appear and continue with that one.
+    while (true) {
+      const dev = await waitForDevice(client);
+      currentDevice = dev;
+      console.log(`\nUsing device: ${dev.name}`);
+      currentVibeFeatures = [];
+      dev.features.forEach((f) => {
+        if (f.hasOutput(OutputType.Vibrate)) currentVibeFeatures.push(f);
+      });
+      console.log(`Attached ${dev.name}: ${currentVibeFeatures.length} vibrate feature(s).`);
+
+      // Block until this specific device disconnects, then loop back to re-discover.
+      await waitUntilDisconnected(client, dev);
+
+      if (currentDevice === dev) {
+        currentDevice = null; // worker will drop pending requests meanwhile
+        currentVibeFeatures = [];
+      }
+      console.log(`\nDevice ${dev.name} is no longer available. Restarting device discovery...`);
     }
-
-    device = client.devices.values().next()!.value;
-    console.log(`\nUsing device: ${device.name}`);
-
-    // Start worker in background
-    startWorker().catch(err => console.error("Worker error:", err));
   } catch (e) {
     if (e instanceof ButtplugClientConnectorException) {
       // Connection failed - server not running, wrong address, network issues, etc.
@@ -87,28 +228,41 @@ async function main(): Promise<void> {
   //await waitForEnter('Press Enter to exit...');
 }
 
-
-const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
-
 //main() must be called on load
 main().catch(console.error);
+
+// Safety net: a stray rejected promise (for example from inside the buttplug
+// client) should log and not crash the LMStudio tool host process.
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
 
 export async function toolsProvider(ctl: ToolsProviderController) {
   const runVibeTool = tool({
     name: "vibrate",
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
-      A call  to this will go into a queue. You can query the state of the queue with the other getCurrentQueue tool.
+      A call to this will go into a queue. You can query the state of the queue with the other getCurrentQueue tool.
       Keep in mind the timer for the delay starts the moment the tool call is performed.
       To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
+      If no device is connected, the request is rejected with an explanatory message instead of being queued.
     `,
     parameters: {
       strength: z.number().int().min(1).max(100),
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1),
-      delay: z.number().gte(0).min(0).max(60)
+      delay: z.number().gte(0).min(0).max(60).default(0),
+      mode: z.number().int().min(0).max(8).default(0),
     },
-    implementation: async ({ strength, duration, reps, delay }) => {
+    implementation: async ({ strength, duration, reps, delay, mode}) => {
+      // Inform the caller instead of throwing when no device is available.
+      if (!currentDevice) {
+        return (
+          'No buttplug device is currently connected, so this vibration was not queued. ' +
+          'Check getCurrentQueue for device status and retry once a device is back.'
+        );
+      }
+
       let lastEndTime = Date.now() + delay * 1000;
 
       for (let i = 0; i < reps; i++) {
@@ -116,6 +270,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
           strength,
           duration,
           time: lastEndTime,
+          mode: mode
         };
         console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}`);
         queue.enqueue(request); // Use enqueue instead of push
@@ -129,58 +284,54 @@ export async function toolsProvider(ctl: ToolsProviderController) {
   
   const getCurrentQueueTool = tool({
     name: "getCurrentQueue",
-    description: text`Returns the current state of the vibration queue and the current time.`,
+    description: text`Returns the current state of the vibration queue, device status and the current time.`,
     parameters: {},
     implementation: async () => {
       return {
+        deviceConnected: !!currentDevice,
+        deviceName: currentDevice ? currentDevice.name : null,
         queue: queue.toArray(),
         now: Date.now(),
       };
     },
   });
+  
+ interface DeviceInfo {
+   name: string;
+   displayName?: string;
+   supportsVibration: boolean;
+   isActive: boolean; // true for the device the vibrate tool is currently driving
+   numberOfModes: number; //some devices have multiple vibrating features
+ }
 
-  return [runVibeTool, getCurrentQueueTool];
-}
-
-
-interface VibrateRequest {
-  strength: number;
-  duration: number;
-  time: number;
-}
-
-async function startWorker() {
-    while (true) {
-        if (queue.isEmpty()) { //is a priority queue, use empty()
-            await delay(100); // Non-blocking sleep when empty
-            continue;
-        }
-        
-        console.log(queue.toArray())
-        
-        // Remove long expired items from the head of the priority queue
-        while (!queue.isEmpty() && queue.front().time+10000 <= Date.now()) {
-          console.log(`removing expired item`);
-          queue.dequeue();
-        }
-        const request = queue.dequeue();
-
-        if (!request) continue;
-
-        console.log(`Processing: strength ${request.strength}, duration ${request.duration}}`);
-
-        // Wait for the scheduled start time if necessary
-        const now = Date.now();
-        if (request.time > now) {
-            await delay(request.time - now);
-        }
-
-       
-       await device?.runOutput(DeviceOutput.Vibrate.percent((request.strength / 100)));
-       await delay(1000 * request.duration);
-       console.log('done');
-       device?.stop();
+const getConnectedDevicesTool = tool({
+  name: "getConnectedDevices",
+  description: text`Returns information about all devices currently connected. Each device's name and whether it supports vibration output, plus which device vibrations are currently being sent to.`,
+  parameters: {},
+  implementation: async () => {
+    if (!buttplugClient) {
+      return { deviceCount: 0, devices: [] as DeviceInfo[] };
     }
-}
+    const devices: DeviceInfo[] = [];
+    buttplugClient.devices.forEach((d) => {
+      let modes = 0;
+       d.features.forEach((f) => { if (f.hasOutput(OutputType.Vibrate)) modes++; });
+      const info: DeviceInfo = {
+        name: d.name,
+        supportsVibration: d.hasOutput(OutputType.Vibrate),
+        isActive: d === currentDevice,
+        numberOfModes: modes,
+      };
+      if (d.displayName) {
+        info.displayName = d.displayName;
+      }
+      devices.push(info);
+    });
+    return { deviceCount: devices.length, devices};
+  },
+});
+  
 
+  return [runVibeTool, getCurrentQueueTool, getConnectedDevicesTool];
+}
 
