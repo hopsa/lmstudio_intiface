@@ -25,23 +25,12 @@ import {
 import { PriorityQueue } from '@datastructures-js/priority-queue';
 
 // The client that is currently active.
-let buttplugClient: ButtplugClient |null = null;
+let buttplugClient: ButtplugClient | null = null;
 
 // The device that is currently active. `null` means "no usable device right now"
 // (either none was ever found, or the previous one disconnected and discovery
 // has not found a replacement yet). Both the worker and the tools read this.
 let currentDevice: ButtplugClientDevice | null = null;
-
-// Vibration-capable features of currentDevice, in feature order.
-// `any` on purpose: we don't import the feature class type here; the only
-// member we ever call on it is runOutput(cmd). Refreshed on every attach/detach.
-let currentVibeFeatures: any[] = [];
-
-// The device the user explicitly asked to use (matched by name or display name).
-// `null` means automatic mode: attach the first vibration-capable device found.
-// A selection persists across disconnects - if the selected device drops off we
-// fall back to automatic for now and switch back automatically when it returns.
-let selectedDeviceName: string | null = null;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -76,41 +65,42 @@ function findDevicesByQuery(client: ButtplugClient, query: string): ButtplugClie
   return matches;
 }
 
-// The user's selected device, or null when the selection is automatic or not
-// currently satisfiable (e.g. the selected device disconnected in the meantime).
-function resolveSelectedDevice(client: ButtplugClient): ButtplugClientDevice | null {
-  if (!selectedDeviceName) return null;
-  const matches = findDevicesByQuery(client, selectedDeviceName);
+// The first connected vibration-capable device matching `query`, or null.
+function findVibrateDevice(client: ButtplugClient, query: string): ButtplugClientDevice | null {
+  const matches = findDevicesByQuery(client, query);
   for (const m of matches) {
     if (m.hasOutput(OutputType.Vibrate)) return m;
   }
   return null;
 }
 
-// Resolves once at least one usable device is available. Honors the user's explicit
-// selection when it currently points at a connected vibration-capable device, and
-// otherwise falls back to automatic picking so the system stays functional.
+// Vibration-capable features of `dev`, in feature order. Positions are 1-based
+// into this list when a request targets a specific motor; mode 0 = all features.
+// `any` on purpose: we don't import the feature class type here; the only
+// member we ever call on it is runOutput(cmd).
+function getVibeFeatures(dev: ButtplugClientDevice): any[] {
+  const feats: any[] = [];
+  dev.features.forEach((f) => { if (f.hasOutput(OutputType.Vibrate)) feats.push(f); });
+  return feats;
+}
+
+// Resolves once at least one vibration-capable device is connected.
 async function waitForDevice(client: ButtplugClient): Promise<ButtplugClientDevice> {
   for (;;) {
-    const preferred = resolveSelectedDevice(client);
-    if (preferred) return preferred;
     const dev = pickDevice(client);
-    if (dev) return dev; // fallback while the selection is unsatisfiable
+    if (dev) return dev;
     console.log('No devices found. Waiting...');
     await delay(DISCOVERY_POLL_MS);
   }
 }
 
-// Resolves when `dev` disconnects, or when the user's selection now points at a
-// different connected device and we should switch over to it right away.
-async function waitUntilActiveDeviceShouldChange(
+// Resolves when `dev` disconnects.
+async function waitForDisconnect(
   client: ButtplugClient,
   dev: ButtplugClientDevice,
-): Promise<'disconnected' | 'replaced'> {
+): Promise<void> {
   for (;;) {
-    if (!deviceStillConnected(client, dev)) return 'disconnected';
-    const preferred = resolveSelectedDevice(client);
-    if (preferred && preferred !== dev) return 'replaced';
+    if (!deviceStillConnected(client, dev)) return;
     await delay(DISCOVERY_POLL_MS);
   }
 }
@@ -120,11 +110,12 @@ interface VibrateRequest {
   duration: number;
   time: number;
   mode: number;
+  device?: string | null; // requested device name/display name; undefined/null = active device
 }
 
 const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
 
-async function startWorker(): Promise<void> {
+async function startWorker(client: ButtplugClient): Promise<void> {
   while (true) {
     if (queue.isEmpty()) { //is a priority queue, use isEmpty()
       await delay(100); // Non-blocking sleep when empty
@@ -148,28 +139,39 @@ async function startWorker(): Promise<void> {
       await delay(request.time - now);
     }
 
-    // Snapshot: the device may have disconnected while we were waiting.
-    const dev = currentDevice;
-    if (!dev) {
-      console.log('Dropping request: no device connected at execution time.');
-      continue;
-    }
-
-    // Resolve a targeted mode against the features attached with the device.
-    // Positions are 1-based into currentVibeFeatures (feature order). null = all.
-    let feat: any = null;
-    if (request.mode > 0) {
-      feat = currentVibeFeatures[request.mode - 1];
-      if (!feat) {
-        console.log(`Dropping request: mode ${request.mode} unavailable (${currentVibeFeatures.length} vibrate feature(s) attached).`);
+    // Resolve the target device against what is connected *right now*. A
+    // per-request device name wins; without one we fall back to the currently
+    // active device. If the requested device is unavailable, drop the request.
+    let dev: ButtplugClientDevice | null = null;
+    if (request.device) {
+      dev = findVibrateDevice(client, request.device);
+      if (!dev) {
+        console.log(`Dropping request: requested device "${request.device}" is not available right now.`);
+        continue;
+      }
+    } else {
+      // Snapshot: the active device may have disconnected while we were waiting.
+      dev = currentDevice;
+      if (!dev) {
+        console.log('Dropping request: no device connected at execution time.');
         continue;
       }
     }
-    
+
+    // Resolve a targeted mode against this device's vibrate features.
+    let feat: any = null;
+    const feats = getVibeFeatures(dev);
+    if (request.mode > 0) {
+      feat = feats[request.mode - 1];
+      if (!feat) {
+        console.log(`Dropping request: mode ${request.mode} unavailable (${feats.length} vibrate feature(s) on "${dev.name}").`);
+        continue;
+      }
+    }
 
     try {
       const cmd = DeviceOutput.Vibrate.percent(request.strength / 100);
-      console.log(`Processing: strength ${request.strength}, duration ${request.duration}, mode ${request.mode === 0 ? 'all' : request.mode}`);
+      console.log(`Processing: strength ${request.strength}, duration ${request.duration}, mode ${request.mode === 0 ? 'all' : request.mode}, device "${dev.name}"`);
       if (feat === null) {
         // Default path, unchanged: device-level runOutput fans out to every vibrate feature.
         await dev.runOutput(cmd);
@@ -218,34 +220,25 @@ async function main(): Promise<void> {
       console.log(`Device disconnected: ${d.name}`);
     });
 
-    // Start worker in background. It never throws; it reads currentDevice.
-    startWorker().catch((err) => console.error("Worker error:", err));
+    // Start worker in background. It never throws; it reads currentDevice and
+    // resolves per-request device names against the live connection.
+    startWorker(client).catch((err) => console.error("Worker error:", err));
 
-    // Device discovery loop: whenever the active device goes away, or a different
-    // connected device is explicitly selected, we fall through here again, wait for
-    // a usable device (preferring any explicit selection) and continue with that one.
+    // Device discovery loop: whenever the active device goes away, wait for a
+    // usable one again and continue with that one.
     while (true) {
       const dev = await waitForDevice(client);
       currentDevice = dev;
-      console.log(`\nUsing device: ${dev.name}` + (selectedDeviceName ? ' (explicitly selected)' : ''));
-      currentVibeFeatures = [];
-      dev.features.forEach((f) => {
-        if (f.hasOutput(OutputType.Vibrate)) currentVibeFeatures.push(f);
-      });
-      console.log(`Attached ${dev.name}: ${currentVibeFeatures.length} vibrate feature(s).`);
+      console.log(`\nUsing device: ${dev.name}`);
+      console.log(`Attached ${dev.name}: ${getVibeFeatures(dev).length} vibrate feature(s).`);
 
-      // Block until this device disconnects or a different connected one is selected.
-      const reason = await waitUntilActiveDeviceShouldChange(client, dev);
+      // Block until this device disconnects.
+      await waitForDisconnect(client, dev);
 
       if (currentDevice === dev) {
         currentDevice = null; // worker will drop pending requests meanwhile
-        currentVibeFeatures = [];
       }
-      console.log(
-        reason === 'disconnected'
-          ? `\nDevice ${dev.name} is no longer available. Restarting device discovery...`
-          : `\nSwitching away from ${dev.name}: a different device was selected.`
-      );
+      console.log(`\nDevice ${dev.name} is no longer available. Restarting device discovery...`);
     }
   } catch (e) {
     if (e instanceof ButtplugClientConnectorException) {
@@ -283,10 +276,10 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     name: "vibrate",
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
+      The optional "device" argument targets a specific connected device by its exact name or display name (see getConnectedDevices); without it, the currently active device is used. A request naming a device that is not available when it comes up for processing is dropped with a log message.
       A call to this will go into a queue. You can query the state of the queue with the other getCurrentQueue tool.
-      Keep in mind the timer for the delay starts the moment the tool call is performed.
-      To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
-      If no device is connected, the request is rejected with an explanatory message instead of being queued.
+      Keep in mind the timer for the delay starts the moment the tool call is performed. To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
+      Requests without a device name are rejected with an explanatory message instead of being queued if no device is connected; requests with a device name are still queued and resolved (or dropped) at processing time.
     `,
     parameters: {
       strength: z.number().int().min(1).max(100),
@@ -294,10 +287,16 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       reps: z.number().int().min(1).max(20).default(1),
       delay: z.number().gte(0).min(0).max(60).default(0),
       mode: z.number().int().min(0).max(8).default(0),
+      device: z.string().optional(),
     },
-    implementation: async ({ strength, duration, reps, delay, mode}) => {
+    implementation: async ({ strength, duration, reps, delay, mode, device }) => {
+      const target = (device ?? '').trim() || null;
+
       // Inform the caller instead of throwing when no device is available.
-      if (!currentDevice) {
+      // Untargeted requests can only run on the active device, so reject them up
+      // front; targeted ones are queued and resolved against live devices at
+      // processing time (dropped there if unavailable).
+      if (!target && !currentDevice) {
         return (
           'No buttplug device is currently connected, so this vibration was not queued. ' +
           'Check getCurrentQueue for device status and retry once a device is back.'
@@ -311,9 +310,10 @@ export async function toolsProvider(ctl: ToolsProviderController) {
           strength,
           duration,
           time: lastEndTime,
-          mode: mode
+          mode: mode,
+          device: target
         };
-        console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}`);
+        console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}${target ? `, device "${target}"` : ''}`);
         queue.enqueue(request); // Use enqueue instead of push
         lastEndTime += 1000 * duration + 100; // Schedule next at end of this run + 100ms gap
       };
@@ -322,34 +322,32 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     },
 
   });
-  
+
   const getCurrentQueueTool = tool({
     name: "getCurrentQueue",
-    description: text`Returns the current state of the vibration queue, device status (including any explicit device selection) and the current time.`,
+    description: text`Returns the current state of the vibration queue, device status and the current time.`,
     parameters: {},
     implementation: async () => {
       return {
         deviceConnected: !!currentDevice,
         deviceName: currentDevice ? currentDevice.name : null,
-        selectedDevice: selectedDeviceName, // explicit user selection; null = automatic (first available)
         queue: queue.toArray(),
         now: Date.now(),
       };
     },
   });
-  
- interface DeviceInfo {
+
+  interface DeviceInfo {
    name: string;
    displayName?: string;
    supportsVibration: boolean;
-   isActive: boolean; // true for the device the vibrate tool is currently driving
-   isSelected: boolean; // true for the explicitly selected device (may differ from active while switching)
+   isActive: boolean; // true for the device used by vibrate when no "device" argument is given
    numberOfModes: number; //some devices have multiple vibrating features
  }
 
 const getConnectedDevicesTool = tool({
   name: "getConnectedDevices",
-  description: text`Returns information about all devices currently connected. Each device's name and whether it supports vibration output, plus which device vibrations are currently being sent to and which one is explicitly selected.`,
+  description: text`Returns information about all devices currently connected. Each device's name and whether it supports vibration output, plus which device vibrations are currently being sent to when no specific device is requested.`,
   parameters: {},
   implementation: async () => {
     if (!buttplugClient) {
@@ -357,14 +355,11 @@ const getConnectedDevicesTool = tool({
     }
     const devices: DeviceInfo[] = [];
     buttplugClient.devices.forEach((d) => {
-      let modes = 0;
-       d.features.forEach((f) => { if (f.hasOutput(OutputType.Vibrate)) modes++; });
       const info: DeviceInfo = {
         name: d.name,
         supportsVibration: d.hasOutput(OutputType.Vibrate),
         isActive: d === currentDevice,
-        isSelected: selectedDeviceName !== null && (d.name === selectedDeviceName || d.displayName === selectedDeviceName),
-        numberOfModes: modes,
+        numberOfModes: getVibeFeatures(d).length,
       };
       if (d.displayName) {
         info.displayName = d.displayName;
@@ -375,60 +370,6 @@ const getConnectedDevicesTool = tool({
   },
 });
 
-const selectDeviceTool = tool({
-  name: "selectDevice",
-  description: text`
-    Select which connected device the vibrate tool should drive. Pass the exact device name or display name as reported by getConnectedDevices; the switch takes effect within roughly a second, and already-queued vibrations continue on their original device. The selection persists: if the selected device disconnects, control falls back to the first available vibration-capable device until it connects again, at which point it is re-selected automatically. Call this tool without a name (or with an empty one) to clear the selection and resume automatic mode; in that case the currently active device stays in use until it disconnects.
-  `,
-  parameters: {
-    name: z.string().optional(),
-  },
-  implementation: async ({ name }) => {
-    if (!buttplugClient) {
-      return 'No buttplug connection is available yet, so no device can be selected. Check getCurrentQueue / getConnectedDevices and retry in a moment.';
-    }
-
-    // No (or empty) name: clear any explicit selection and resume automatic mode.
-    if (!name || name.trim() === '') {
-      const hadSelection = selectedDeviceName !== null;
-      selectedDeviceName = null;
-      return hadSelection
-        ? 'Selection cleared. Automatic mode resumed - the currently active device stays in use until it disconnects.'
-        : 'No selection was set; automatic mode (first vibration-capable device) is already active.';
-    }
-
-    const matches = findDevicesByQuery(buttplugClient, name);
-    if (matches.length === 0) {
-      const available: string[] = [];
-      buttplugClient.devices.forEach((d) => {
-        available.push(d.displayName ? `${d.name} (display: ${d.displayName})` : d.name);
-      });
-      return available.length === 0
-        ? `No device is currently connected, so "${name}" cannot be selected yet. The selection would not be remembered - call selectDevice again once the device appears in getConnectedDevices.`
-        : `No connected device matches "${name}". Available devices: ${available.join('; ')}. Call selectDevice with one of those names, or omit the name to clear any selection.`;
-    }
-    if (matches.length > 1) {
-      const list = matches.map((d) => d.name).join(', ');
-      return `The query "${name}" is ambiguous and matched several devices: ${list}. Use a more specific name.`;
-    }
-
-    const dev = matches[0];
-    if (!dev) {
-      return 'Unexpected state: the device list changed between calls. Try getConnectedDevices again.';
-    }
-    if (!dev.hasOutput(OutputType.Vibrate)) {
-      return `"${dev.name}" does not support vibration output, so the vibrate tool cannot drive it. Pick one of the other devices listed by getConnectedDevices instead.`;
-    }
-
-    selectedDeviceName = dev.name; // store the canonical name, not a display alias
-    console.log(`Device selection -> ${dev.name}`);
-    if (currentDevice === dev) {
-      return `"${dev.name}" is already the active device. The selection has been recorded so it will be re-applied automatically after reconnects.`;
-    }
-    return `Selected "${dev.name}". It becomes the active vibration target within roughly a second.`;
-  },
-});
-
-  return [runVibeTool, getCurrentQueueTool, getConnectedDevicesTool, selectDeviceTool];
+  return [runVibeTool, getCurrentQueueTool, getConnectedDevicesTool];
 }
 
