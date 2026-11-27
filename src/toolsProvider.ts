@@ -32,6 +32,11 @@ let buttplugClient: ButtplugClient | null = null;
 // has not found a replacement yet). Both the worker and the tools read this.
 let currentDevice: ButtplugClientDevice | null = null;
 
+// Schedule mode: while true, vibrate calls are collected into scheduleQueue
+// instead of being executed; executeSchedule transfers them to the execution
+// queue (re-basing all delays to that moment) and turns this back off.
+let scheduleMode = false;
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -113,7 +118,24 @@ interface VibrateRequest {
   device?: string | null; // requested device name/display name; undefined/null = active device
 }
 
+// A vibrate call made while schedule mode is active. It is not a queue entry
+// yet: `delay` and `reps` are still the raw parameters, because delays only
+// become concrete (absolute) times when executeSchedule runs - at which point
+// they are all re-based to *that* moment.
+interface ScheduledVibration {
+  strength: number;
+  duration: number;
+  delay: number; // seconds after executeSchedule when the first rep starts
+  reps: number;
+  mode: number;
+  device?: string | null;
+}
+
 const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
+
+// Pending vibrate calls while schedule mode is active. Order here does not
+// affect execution (the main queue orders by time), only log/summary order.
+const scheduleQueue: ScheduledVibration[] = [];
 
 async function startWorker(client: ButtplugClient): Promise<void> {
   while (true) {
@@ -277,9 +299,9 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
       The optional "device" argument targets a specific connected device by its exact name or display name (see getConnectedDevices); without it, the currently active device is used. A request naming a device that is not available when it comes up for processing is dropped with a log message.
-      A call to this will go into a queue. You can query the state of the queue with the other getCurrentQueue tool.
-      Keep in mind the timer for the delay starts the moment the tool call is performed. To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
-      Requests without a device name are rejected with an explanatory message instead of being queued if no device is connected; requests with a device name are still queued and resolved (or dropped) at processing time.
+      If schedule mode is active (entered via enterScheduleMode), calls are always accepted and collected into a pending schedule instead of being executed; their delays will then be counted from the moment executeSchedule is called, so use cumulative delay offsets when composing a sequence (e.g. the second request's delay must exceed the first request's total runtime). The tool returns "scheduled" in that case.
+      A call to this goes into an execution queue otherwise. You can query the state of both queues with the getCurrentQueue tool. Keep in mind the timer for the delay starts the moment the tool call is performed. To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
+      Outside schedule mode, requests without a device name are rejected with an explanatory message instead of being queued if no device is connected; requests with a device name are still queued and resolved (or dropped) at processing time.
     `,
     parameters: {
       strength: z.number().int().min(1).max(100),
@@ -291,6 +313,17 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     },
     implementation: async ({ strength, duration, reps, delay, mode, device }) => {
       const target = (device ?? '').trim() || null;
+
+      // Schedule mode: collect the call as-is. Delays only become concrete when
+      // executeSchedule runs (re-based to that moment), so no device is needed
+      // right now - availability is handled at processing time like any other
+      // request.
+      if (scheduleMode) {
+        const scheduled: ScheduledVibration = { strength, duration, delay, reps, mode, device: target };
+        scheduleQueue.push(scheduled);
+        console.log(`Scheduled: strength ${strength}, duration ${duration}, delay ${delay}s, reps ${reps}${target ? `, device "${target}"` : ''} (${scheduleQueue.length} pending)`);
+        return 'scheduled';
+      }
 
       // Inform the caller instead of throwing when no device is available.
       // Untargeted requests can only run on the active device, so reject them up
@@ -323,12 +356,69 @@ export async function toolsProvider(ctl: ToolsProviderController) {
 
   });
 
+  const enterScheduleModeTool = tool({
+    name: "enterScheduleMode",
+    description: text`
+      Enter schedule mode. While it is active, vibrate calls are not executed - they are collected into a pending schedule instead, with their delay values interpreted as offsets from the moment executeSchedule is called (so use cumulative delays when planning a sequence). Call executeSchedule to run everything that was scheduled and leave schedule mode again. Calling this while already in schedule mode keeps the entries collected so far.
+    `,
+    parameters: {},
+    implementation: async () => {
+      const wasActive = scheduleMode;
+      scheduleMode = true;
+      return wasActive
+        ? `Already in schedule mode with ${scheduleQueue.length} pending request(s). Call executeSchedule to run them.`
+        : 'Schedule mode enabled. vibrate calls will now be collected into the pending schedule instead of being executed, until you call executeSchedule.';
+    },
+  });
+
+  const executeScheduleTool = tool({
+    name: "executeSchedule",
+    description: text`
+      Exit schedule mode and transfer everything that was scheduled into the execution queue. All delays of the transferred requests are counted from this moment, not from when the vibrate calls were made. If nothing is pending, nothing happens.
+    `,
+    parameters: {},
+    implementation: async () => {
+      // Leave schedule mode first so any further vibrate calls go straight to
+      // the execution queue instead of the (now draining) schedule queue.
+      scheduleMode = false;
+
+      if (scheduleQueue.length === 0) {
+        return 'No scheduled vibrations pending. Schedule mode is off.';
+      }
+
+      const now = Date.now(); // all transferred delays are counted from this moment
+      const items = scheduleQueue.splice(0); // take everything, clear the schedule queue
+      let totalReps = 0;
+
+      for (const item of items) {
+        let t = now + item.delay * 1000;
+        for (let i = 0; i < item.reps; i++) {
+          const request: VibrateRequest = {
+            strength: item.strength,
+            duration: item.duration,
+            time: t,
+            mode: item.mode,
+            device: item.device,
+          };
+          console.log(`Schedule -> queue: strength ${request.strength}, duration ${request.duration}, time ${request.time}${item.device ? `, device "${item.device}"` : ''}`);
+          queue.enqueue(request);
+          totalReps++;
+          t += 1000 * item.duration + 100; // next rep at end of this run + 100ms gap
+        }
+      }
+
+      return `Schedule executed: ${items.length} request(s) / ${totalReps} vibration(s) moved to the execution queue with delays counted from now. Schedule mode is off.`;
+    },
+  });
+
   const getCurrentQueueTool = tool({
     name: "getCurrentQueue",
-    description: text`Returns the current state of the vibration queue, device status and the current time.`,
+    description: text`Returns the current state of the vibration system: whether schedule mode is active and what is pending in the schedule queue, the execution queue, device status and the current time.`,
     parameters: {},
     implementation: async () => {
       return {
+        scheduleMode,
+        scheduleQueue, // pending vibrate calls awaiting executeSchedule; delays are offsets from that call
         deviceConnected: !!currentDevice,
         deviceName: currentDevice ? currentDevice.name : null,
         queue: queue.toArray(),
@@ -370,6 +460,6 @@ const getConnectedDevicesTool = tool({
   },
 });
 
-  return [runVibeTool, getCurrentQueueTool, getConnectedDevicesTool];
+  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool];
 }
 
