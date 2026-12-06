@@ -136,6 +136,36 @@ const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
 //pending stop timers, keyed with deviceIndex:mode
 const pendingStops = new Map<string, NodeJS.Timeout>();
 
+//stop timer of the worker thread, waiting for start of newest dequeued command
+let clearFlag = false
+let startWaitInterrupt: (() => void) | null = null;
+
+// Like delay(), but resolves with true as soon as interruptStartWait() is
+// called (by clearAll), or after `ms` with false otherwise.
+function interruptibleDelay(ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      startWaitInterrupt = null;
+      resolve(false);
+    }, ms);
+    startWaitInterrupt = () => {
+      clearTimeout(timer);
+      startWaitInterrupt = null;
+      resolve(true);
+    };
+  });
+}
+
+// Wakes the worker's pending start-time sleep early, if there is one.
+function interruptStartWait(): void {
+  if (startWaitInterrupt) {
+    const fn = startWaitInterrupt;
+    startWaitInterrupt = null;
+    fn();
+  }
+}
+
+
 // Pending vibrate calls while schedule mode is active. Order here does not
 // affect execution (the main queue orders by time), only log/summary order.
 const scheduleQueue: ScheduledVibration[] = [];
@@ -158,10 +188,17 @@ async function startWorker(client: ButtplugClient): Promise<void> {
     const request = queue.dequeue();
     if (!request) continue;
 
+
     // Wait for the scheduled start time if necessary
     const now = Date.now();
     if (request.time > now) {
-      await delay(request.time - now);
+      await interruptibleDelay(request.time - now);
+      if(clearFlag === true) {
+        console.log('dropping request');
+        clearFlag = false;
+        continue;
+      }
+
     }
 
     // Resolve the target device against what is connected *right now*. A
@@ -485,12 +522,13 @@ const clearAllTool = tool({
     description: text`Clears all vibration state at once: removes every pending request from the execution queue, discards everything collected in schedule mode (the schedule mode flag itself is left unchanged), cancels all pending stop timers and sends a full stop to every connected device so nothing keeps vibrating. Returns counts of what was cleared.`,
     parameters: {},
     implementation: async () => {
-      // 1) Empty the execution queue. Dequeue-until-empty only relies on API this file already uses (isEmpty/dequeue).
-      let clearedExecution = 0;
-      while (!queue.isEmpty()) {
-        queue.dequeue();
-        clearedExecution++;
-      }
+      // 1) Empty the execution queue.
+      let clearedExecution =  queue.size();
+      queue.clear()
+      
+      //2) interrupt the waiting worker thread if it's currently waitinf for a request to start.
+      clearFlag=true;
+      interruptStartWait();
 
       // 2) Discard everything collected in schedule mode. The flag itself is left as-is so further vibrate calls keep behaving the same way.
       const clearedScheduled = scheduleQueue.splice(0).length;
