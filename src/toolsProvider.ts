@@ -133,6 +133,9 @@ interface ScheduledVibration {
 
 const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
 
+//pending stop timers, keyed with deviceIndex:mode
+const pendingStops = new Map<string, NodeJS.Timeout>();
+
 // Pending vibrate calls while schedule mode is active. Order here does not
 // affect execution (the main queue orders by time), only log/summary order.
 const scheduleQueue: ScheduledVibration[] = [];
@@ -191,19 +194,35 @@ async function startWorker(client: ButtplugClient): Promise<void> {
       }
     }
 
+    //cancel any pending stop requests for this target
+    const stopKey = `${dev.index}:${request.mode}`;
+    const pendingStop = pendingStops.get(stopKey);
+    if (pendingStop) {
+      clearTimeout(pendingStop);
+      pendingStops.delete(stopKey);
+    }
+
+    //start vibration and queue up a stop request with delay.
     try {
       const cmd = DeviceOutput.Vibrate.percent(request.strength / 100);
+      // Workaround for missing per-feature stop command.
+      const stopCmd = DeviceOutput.Vibrate.percent(0);
       console.log(`Processing: strength ${request.strength}, duration ${request.duration}, mode ${request.mode === 0 ? 'all' : request.mode}, device "${dev.name}"`);
       if (feat === null) {
-        // Default path, unchanged: device-level runOutput fans out to every vibrate feature.
+        // Default path, unchanged: device-level runOutput fans out to every vibrate feature, stop stops all.
         await dev.runOutput(cmd);
+        pendingStops.set(stopKey, setTimeout(() => {
+          pendingStops.delete(stopKey);
+          dev.stop();
+        }, request.duration * 1000));
       } else {
         // Targeted mode: drive only the selected motor
         await feat.runOutput(cmd);
+        pendingStops.set(stopKey, setTimeout(() => {
+          pendingStops.delete(stopKey);
+          void feat.runOutput(stopCmd);
+        }, request.duration * 1000));
       }
-      await delay(1000 * request.duration);
-      console.log('done');
-      dev.stop();
     } catch (e) {
       // The device went away mid-command. Swallow the error so the worker keeps
       // running; main()'s discovery loop will re-attach a new device on its own.
@@ -215,6 +234,7 @@ async function startWorker(client: ButtplugClient): Promise<void> {
     }
   }
 }
+
 
 async function main(): Promise<void> {
   // Create a client with your application's name.
@@ -460,6 +480,51 @@ const getConnectedDevicesTool = tool({
   },
 });
 
-  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool];
+const clearAllTool = tool({
+    name: "clearAll",
+    description: text`Clears all vibration state at once: removes every pending request from the execution queue, discards everything collected in schedule mode (the schedule mode flag itself is left unchanged), cancels all pending stop timers and sends a full stop to every connected device so nothing keeps vibrating. Returns counts of what was cleared.`,
+    parameters: {},
+    implementation: async () => {
+      // 1) Empty the execution queue. Dequeue-until-empty only relies on API this file already uses (isEmpty/dequeue).
+      let clearedExecution = 0;
+      while (!queue.isEmpty()) {
+        queue.dequeue();
+        clearedExecution++;
+      }
+
+      // 2) Discard everything collected in schedule mode. The flag itself is left as-is so further vibrate calls keep behaving the same way.
+      const clearedScheduled = scheduleQueue.splice(0).length;
+
+      // 3) Cancel every pending stop timer, then send a full stop to all connected devices (this also kills any vibration currently running, including per-feature ones from targeted modes).
+      let cancelledStops = 0;
+      for (const timer of pendingStops.values()) {
+        clearTimeout(timer);
+        cancelledStops++;
+      }
+      pendingStops.clear();
+
+      let stoppedDevices = 0;
+      if (buttplugClient) {
+        const stopPromises: Promise<void>[] = [];
+        buttplugClient.devices.forEach((d) => {
+          stopPromises.push(d.stop());
+        });
+        const results = await Promise.allSettled(stopPromises);
+        stoppedDevices = results.filter((r) => r.status === 'fulfilled').length;
+      }
+
+      console.log(`clearAll: cleared ${clearedExecution} queued request(s), ${clearedScheduled} scheduled request(s), ${cancelledStops} pending stop timer(s); stopped ${stoppedDevices} device(s).`);
+
+      return {
+        clearedExecutionRequests: clearedExecution,
+        clearedScheduledRequests: clearedScheduled,
+        cancelledPendingStops: cancelledStops,
+        devicesStopped: stoppedDevices,
+        scheduleModeStillActive: scheduleMode,
+      };
+    },
+  });
+
+  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool, clearAllTool];
 }
 
