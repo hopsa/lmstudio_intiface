@@ -358,6 +358,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
       The optional "device" argument targets a specific connected device by its exact name or display name (see getConnectedDevices); without it, the currently active device is used. A request naming a device that is not available when it comes up for processing is dropped with a log message.
+      The optional motorSelection argument can select a motor for devices with several motors. 0 is default and selects all.
       If schedule mode is active (entered via enterScheduleMode), calls are always accepted and collected into a pending schedule instead of being executed; their delays will then be counted from the moment executeSchedule is called, so use cumulative delay offsets when composing a sequence (e.g. the second request's delay must exceed the first request's total runtime). The tool returns "scheduled" in that case.
       A call to this goes into an execution queue otherwise. You can query the state of both queues with the getCurrentQueue tool. Keep in mind the timer for the delay starts the moment the tool call is performed. To control when the physical effect happens it is usually easiest to use no delay and place the tool call in the answer at the appropriate place.
       Outside schedule mode, requests without a device name are rejected with an explanatory message instead of being queued if no device is connected; requests with a device name are still queued and resolved (or dropped) at processing time.
@@ -367,7 +368,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1),
       delay: z.number().gte(0).min(0).max(600).default(0),
-      mode: z.number().int().min(0).max(8).default(0),
+      motorSelection: z.number().int().min(0).max(8).default(0),
       device: z.string().optional(),
     },
     implementation: async ({ strength, duration, reps, delay, mode, device }) => {
@@ -378,7 +379,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       // right now - availability is handled at processing time like any other
       // request.
       if (scheduleMode) {
-        const scheduled: ScheduledVibration = { strength, duration, delay, reps, mode, device: target };
+        const scheduled: ScheduledVibration = { strength, duration, delay, reps, motorSelection, device: target };
         scheduleQueue.push(scheduled);
         console.log(`Scheduled: strength ${strength}, duration ${duration}, delay ${delay}s, reps ${reps}${target ? `, device "${target}"` : ''} (${scheduleQueue.length} pending)`);
         return 'scheduled';
@@ -402,7 +403,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
           strength,
           duration,
           time: lastEndTime,
-          mode: mode,
+          mode: motorSelection,
           device: target
         };
         console.log(`Queued: strength ${request.strength}, duration ${request.duration}, time ${request.time}${target ? `, device "${target}"` : ''}`);
@@ -491,7 +492,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
    displayName?: string;
    supportsVibration: boolean;
    isActive: boolean; // true for the device used by vibrate when no "device" argument is given
-   numberOfModes: number; //some devices have multiple vibrating features
+   numberOfMotors: number; //some devices have multiple vibrating features
  }
 
 const getConnectedDevicesTool = tool({
@@ -508,7 +509,7 @@ const getConnectedDevicesTool = tool({
         name: d.name,
         supportsVibration: d.hasOutput(OutputType.Vibrate),
         isActive: d === currentDevice,
-        numberOfModes: getVibeFeatures(d).length,
+        numberOfMotors: getVibeFeatures(d).length,
       };
       if (d.displayName) {
         info.displayName = d.displayName;
@@ -517,7 +518,7 @@ const getConnectedDevicesTool = tool({
     });
     return { deviceCount: devices.length, devices};
   },
-});
+}); 
 
 const clearAllTool = tool({
     name: "clearAll",
