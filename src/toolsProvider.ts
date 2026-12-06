@@ -157,12 +157,14 @@ function interruptibleDelay(ms: number): Promise<boolean> {
 }
 
 // Wakes the worker's pending start-time sleep early, if there is one.
-function interruptStartWait(): void {
+function interruptStartWait(): bool {
   if (startWaitInterrupt) {
     const fn = startWaitInterrupt;
     startWaitInterrupt = null;
     fn();
+    return true;
   }
+  return false;
 }
 
 
@@ -530,10 +532,10 @@ const clearAllTool = tool({
       clearFlag=true;
       interruptStartWait();
 
-      // 2) Discard everything collected in schedule mode. The flag itself is left as-is so further vibrate calls keep behaving the same way.
+      // 3) Discard everything collected in schedule mode. The flag itself is left as-is so further vibrate calls keep behaving the same way.
       const clearedScheduled = scheduleQueue.splice(0).length;
 
-      // 3) Cancel every pending stop timer, then send a full stop to all connected devices (this also kills any vibration currently running, including per-feature ones from targeted modes).
+      // 4) Cancel every pending stop timer, then send a full stop to all connected devices (this also kills any vibration currently running, including per-feature ones from targeted modes).
       let cancelledStops = 0;
       for (const timer of pendingStops.values()) {
         clearTimeout(timer);
@@ -551,7 +553,7 @@ const clearAllTool = tool({
         stoppedDevices = results.filter((r) => r.status === 'fulfilled').length;
       }
 
-      console.log(`clearAll: cleared ${clearedExecution} queued request(s), ${clearedScheduled} scheduled request(s), ${cancelledStops} pending stop timer(s); stopped ${stoppedDevices} device(s).`);
+      console.log(`clearAll: cleared ${clearedExecution} queued requests, ${clearedScheduled} scheduled requests, ${cancelledStops} pending stop timers, interrupted active request; stopped ${stoppedDevices} device(s).`);
 
       return {
         clearedExecutionRequests: clearedExecution,
