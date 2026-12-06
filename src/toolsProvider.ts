@@ -140,7 +140,7 @@ const scheduleQueue: ScheduledVibration[] = [];
 async function startWorker(client: ButtplugClient): Promise<void> {
   while (true) {
     if (queue.isEmpty()) { //is a priority queue, use isEmpty()
-      await delay(100); // Non-blocking sleep when empty
+      await delay(20); // Non-blocking sleep when empty
       continue;
     }
 
@@ -307,7 +307,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       strength: z.number().int().min(1).max(100),
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1),
-      delay: z.number().gte(0).min(0).max(60).default(0),
+      delay: z.number().gte(0).min(0).max(600).default(0),
       mode: z.number().int().min(0).max(8).default(0),
       device: z.string().optional(),
     },
