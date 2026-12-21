@@ -371,7 +371,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       motorSelection: z.number().int().min(0).max(8).default(0),
       device: z.string().optional(),
     },
-    implementation: async ({ strength, duration, reps, delay, mode, device }) => {
+    implementation: async ({ strength, duration, reps, delay, motorSelection, device }) => {
       const target = (device ?? '').trim() || null;
 
       // Schedule mode: collect the call as-is. Delays only become concrete when
