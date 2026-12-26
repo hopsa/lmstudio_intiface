@@ -157,7 +157,7 @@ function interruptibleDelay(ms: number): Promise<boolean> {
 }
 
 // Wakes the worker's pending start-time sleep early, if there is one.
-function interruptStartWait(): bool {
+function interruptStartWait(): boolean {
   if (startWaitInterrupt) {
     const fn = startWaitInterrupt;
     startWaitInterrupt = null;
@@ -357,6 +357,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
     name: "vibrate",
     description: text`
       Run a vibrating sex toy with the specified strength in percent, duration in seconds and optionally repetitions and delay in seconds.
+      If "reps" are used, each pulse is of "duration" repeated "reps" times with 0.1 seconds gap.
       The optional "device" argument targets a specific connected device by its exact name or display name (see getConnectedDevices); without it, the currently active device is used. A request naming a device that is not available when it comes up for processing is dropped with a log message.
       The optional motorSelection argument can select a motor for devices with several motors. 0 is default and selects all.
       If schedule mode is active (entered via enterScheduleMode), calls are always accepted and collected into a pending schedule instead of being executed; their delays will then be counted from the moment executeSchedule is called, so use cumulative delay offsets when composing a sequence (e.g. the second request's delay must exceed the first request's total runtime). The tool returns "scheduled" in that case.
@@ -367,7 +368,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       strength: z.number().int().min(1).max(100),
       duration: z.number().positive().min(0.1).max(60),
       reps: z.number().int().min(1).max(20).default(1),
-      delay: z.number().gte(0).min(0).max(600).default(0),
+      delay: z.number().gte(0).min(0).max(6000).default(0),
       motorSelection: z.number().int().min(0).max(8).default(0),
       device: z.string().optional(),
     },
@@ -379,7 +380,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
       // right now - availability is handled at processing time like any other
       // request.
       if (scheduleMode) {
-        const scheduled: ScheduledVibration = { strength, duration, delay, reps, motorSelection, device: target };
+        const scheduled: ScheduledVibration = { strength, duration, delay, reps, mode: motorSelection, device: target };
         scheduleQueue.push(scheduled);
         console.log(`Scheduled: strength ${strength}, duration ${duration}, delay ${delay}s, reps ${reps}${target ? `, device "${target}"` : ''} (${scheduleQueue.length} pending)`);
         return 'scheduled';
