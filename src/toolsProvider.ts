@@ -24,6 +24,8 @@ import {
 } from 'buttplug';
 import { PriorityQueue } from '@datastructures-js/priority-queue';
 
+import { getDeviceDescription, setDeviceDescription } from './descriptions';
+
 // The client that is currently active.
 let buttplugClient: ButtplugClient | null = null;
 
@@ -494,6 +496,7 @@ export async function toolsProvider(ctl: ToolsProviderController) {
    supportsVibration: boolean;
    isActive: boolean; // true for the device used by vibrate when no "device" argument is given
    numberOfMotors: number; //some devices have multiple vibrating features
+   description?: string; // persistent note stored via setDescription, if any
  }
 
 const getConnectedDevicesTool = tool({
@@ -512,6 +515,12 @@ const getConnectedDevicesTool = tool({
         isActive: d === currentDevice,
         numberOfMotors: getVibeFeatures(d).length,
       };
+      // Surface the persisted note (if any) so device info and its annotation come
+      // from a single call. Look up by name first, then display name.
+      const stored = getDeviceDescription(d.name) ?? (d.displayName ? getDeviceDescription(d.displayName) : undefined);
+      if (stored !== undefined) {
+        info.description = stored;
+      }
       if (d.displayName) {
         info.displayName = d.displayName;
       }
@@ -567,6 +576,53 @@ const clearAllTool = tool({
     },
   });
 
-  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool, clearAllTool];
+  const setDescriptionTool = tool({
+    name: "setDescription",
+    description: text`
+      Store a free-text description for a device, keyed by its exact name or display name as returned by getConnectedDevices. The device does not need to be connected; the value is persisted to disk and survives sessions and plugin restarts. Use it to annotate devices with notes worth remembering between conversations (e.g. what they feel like, where they are worn, special handling). Setting an empty string clears any stored description for that name.
+    `,
+    parameters: {
+      deviceName: z.string().min(1),
+      description: z.string(),
+    },
+    implementation: async ({ deviceName, description }) => {
+      const key = deviceName.trim();
+      try {
+        setDeviceDescription(key, description);
+      } catch (e) {
+        console.error(`setDescription failed for "${key}":`, e);
+        return `The description was NOT saved because persisting to disk failed: ${String(e)}`;
+      }
+
+      if (description === '') {
+        console.log(`setDescription: cleared note for "${key}"`);
+        return `Cleared any stored description for device "${key}".`;
+      }
+
+      console.log(`setDescription: stored note for "${key}" (${description.length} chars)`);
+      const connected = buttplugClient ? findDevicesByQuery(buttplugClient, key).length > 0 : false;
+      return `Stored the description for device "${key}"${connected ? ' (currently connected)' : ''}. It persists across sessions and plugin restarts.`;
+    },
+  });
+
+  const getDescriptionTool = tool({
+    name: "getDescription",
+    description: text`
+      Retrieve the free-text description stored for a device by its exact name or display name (see getConnectedDevices). Returns the persisted value set via setDescription, or reports that no description is stored. The device does not need to be connected; descriptions persist across sessions and plugin restarts.
+    `,
+    parameters: {
+      deviceName: z.string().min(1),
+    },
+    implementation: async ({ deviceName }) => {
+      const key = deviceName.trim();
+      const stored = getDeviceDescription(key);
+      if (stored === undefined) {
+        return `No description is stored for device "${key}". Use setDescription to add one.`;
+      }
+      return stored;
+    },
+  });
+
+  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool, clearAllTool, setDescriptionTool, getDescriptionTool];
 }
 
