@@ -25,6 +25,14 @@ import {
 import { PriorityQueue } from '@datastructures-js/priority-queue';
 
 import { getDeviceDescription, setDeviceDescription } from './descriptions';
+import {
+  type PatternEntry,
+  getPattern,
+  listStoredPatterns,
+  patternSpan,
+  savePattern,
+  deletePattern as deleteStoredPattern,
+} from './patterns';
 
 // The client that is currently active.
 let buttplugClient: ButtplugClient | null = null;
@@ -123,15 +131,10 @@ interface VibrateRequest {
 // A vibrate call made while schedule mode is active. It is not a queue entry
 // yet: `delay` and `reps` are still the raw parameters, because delays only
 // become concrete (absolute) times when executeSchedule runs - at which point
-// they are all re-based to *that* moment.
-interface ScheduledVibration {
-  strength: number;
-  duration: number;
-  delay: number; // seconds after executeSchedule when the first rep starts
-  reps: number;
-  mode: number;
-  device?: string | null;
-}
+// they are all re-based to *that* moment. The shape is shared with the pattern
+// library (patterns.ts): a stored pattern is exactly a list of these, which is
+// what keeps stored patterns movable until executeSchedule.
+type ScheduledVibration = PatternEntry;
 
 const queue = new PriorityQueue<VibrateRequest>((a, b) => a.time - b.time);
 
@@ -623,6 +626,171 @@ const clearAllTool = tool({
     },
   });
 
-  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool, clearAllTool, setDescriptionTool, getDescriptionTool];
+  const savePatternTool = tool({
+    name: "savePattern",
+    description: text`
+      Save a pre-planned vibration pattern under a name in the persistent pattern library. Each entry has the same fields as vibrate (strength, duration, reps, motorSelection, optional device) plus a relative "delay" in seconds counted from the moment the pattern is started; use cumulative delays for later entries. Entries are stored with relative offsets, not absolute times, so the pattern can later be inserted into a schedule at any start time via insertPattern. Saving a name that already exists replaces it. No schedule mode is needed. Returns the entry count and the pattern's total span in seconds.
+    `,
+    parameters: {
+      name: z.string().min(1),
+      entries: z.array(
+        z.object({
+          strength: z.number().int().min(1).max(100),
+          duration: z.number().positive().min(0.1).max(60),
+          delay: z.number().gte(0).min(0).max(6000).default(0),
+          reps: z.number().int().min(1).max(20).default(1),
+          motorSelection: z.number().int().min(0).max(8).default(0),
+          device: z.string().optional(),
+        })
+      ).min(1),
+    },
+    implementation: async ({ name, entries }) => {
+      const key = name.trim();
+      const stored: PatternEntry[] = entries.map((e) => {
+        const dev = (e.device ?? '').trim();
+        return {
+          strength: e.strength,
+          duration: e.duration,
+          delay: e.delay,
+          reps: e.reps,
+          mode: e.motorSelection,
+          device: dev !== '' ? dev : null,
+        };
+      });
+
+      let replaced = false;
+      try {
+        replaced = savePattern(key, stored);
+      } catch (e) {
+        console.error(`savePattern failed for "${key}":`, e);
+        return `The pattern was NOT saved because persisting to disk failed: ${String(e)}`;
+      }
+
+      console.log(`savePattern: stored "${key}" (${stored.length} entries, span ${patternSpan(stored)}s)`);
+      return (
+        `Saved pattern "${key}": ${stored.length} entr${stored.length === 1 ? 'y' : 'ies'}, total span ${patternSpan(stored)}s.` +
+        (replaced ? ' Replaced an existing pattern with the same name.' : '') +
+        ' It persists across sessions. Insert it with insertPattern.'
+      );
+    },
+  });
+
+  const insertScheduleIntoLibraryTool = tool({
+    name: "insertScheduleIntoLibrary",
+    description: text`
+      Store the current pending schedule as a named pattern in the persistent pattern library. Requires schedule mode (call enterScheduleMode first, then queue the vibrations to store with vibrate). Takes the current schedule queue: the entries are stored under the given name and the queue is emptied afterwards (schedule mode itself stays active). If saving to disk fails, the queue is restored and nothing is lost. Returns the stored entry count and the pattern's total span in seconds.
+    `,
+    parameters: {
+      name: z.string().min(1),
+    },
+    implementation: async ({ name }) => {
+      const key = name.trim();
+
+      if (!scheduleMode) {
+        return (
+          'insertScheduleIntoLibrary requires schedule mode. Call enterScheduleMode first, '
+          + 'queue the vibrations you want to store with vibrate, then call this tool.'
+        );
+      }
+      if (scheduleQueue.length === 0) {
+        return 'The schedule queue is empty - there is nothing to store as a pattern.';
+      }
+
+      const snapshot = scheduleQueue.splice(0); // take-and-empty; restored if the write fails
+      let replaced = false;
+      try {
+        replaced = savePattern(key, snapshot);
+      } catch (e) {
+        scheduleQueue.push(...snapshot);
+        console.error(`insertScheduleIntoLibrary failed for "${key}":`, e);
+        return `The pattern was NOT saved because persisting to disk failed (the schedule was restored): ${String(e)}`;
+      }
+
+      console.log(`insertScheduleIntoLibrary: stored "${key}" (${snapshot.length} entries, span ${patternSpan(snapshot)}s)`);
+      return (
+        `Saved the current schedule as pattern "${key}": ${snapshot.length} entr${snapshot.length === 1 ? 'y' : 'ies'}, total span ${patternSpan(snapshot)}s.` +
+        (replaced ? ' Replaced an existing pattern with the same name.' : '') +
+        ' The schedule queue is now empty; schedule mode is still active. Insert the pattern with insertPattern.'
+      );
+    },
+  });
+
+  const insertPatternTool = tool({
+    name: "insertPattern",
+    description: text`
+      Insert a stored pattern (see listPatterns) into the current pending schedule, shifted so that its first entry starts "startDelay" seconds after the moment executeSchedule is called. All of the pattern's internal relative offsets are preserved. Requires schedule mode; call enterScheduleMode first if it is not active. Per-entry device and motor targeting is resolved (or dropped) at execution time exactly like vibrate calls. Returns the inserted entry count and the pattern's span in seconds so you can place further entries after it.
+    `,
+    parameters: {
+      name: z.string().min(1),
+      startDelay: z.number().gte(0).min(0).max(6000).default(0),
+    },
+    implementation: async ({ name, startDelay }) => {
+      const key = name.trim();
+
+      if (!scheduleMode) {
+        return (
+          'insertPattern requires schedule mode. Call enterScheduleMode first, insert your '
+          + 'patterns with this tool, then call executeSchedule to run them.'
+        );
+      }
+      const stored = getPattern(key);
+      if (!stored) {
+        return `No pattern named "${key}" is stored in the library. Check listPatterns for available names.`;
+      }
+
+      for (const e of stored) {
+        scheduleQueue.push({ ...e, delay: e.delay + startDelay });
+      }
+      console.log(`insertPattern: inserted "${key}" (${stored.length} entries, startDelay ${startDelay}s, span ${patternSpan(stored)}s; queue now ${scheduleQueue.length})`);
+      return (
+        `Inserted pattern "${key}" into the schedule: ${stored.length} entr${stored.length === 1 ? 'y' : 'ies'} ` +
+        `starting ${startDelay}s after executeSchedule, span ${patternSpan(stored)}s. ` +
+        `The schedule queue now holds ${scheduleQueue.length} entr${scheduleQueue.length === 1 ? 'y' : 'ies'}; call executeSchedule to run everything.`
+      );
+    },
+  });
+
+  const listPatternsTool = tool({
+    name: "listPatterns",
+    description: text`
+      List the patterns stored in the persistent pattern library: each pattern's name, number of entries and total span in seconds. Patterns are created with savePattern or insertScheduleIntoLibrary, inserted into a schedule with insertPattern, and removed with deletePattern. The library persists across sessions.
+    `,
+    parameters: {},
+    implementation: async () => {
+      const patterns = listStoredPatterns().map((p) => ({
+        name: p.name,
+        entryCount: p.entries.length,
+        spanSeconds: patternSpan(p.entries),
+      }));
+      return { patternCount: patterns.length, patterns };
+    },
+  });
+
+  const deletePatternTool = tool({
+    name: "deletePattern",
+    description: text`
+      Delete a pattern from the persistent pattern library by exact name (see listPatterns). Deletion is permanent, but does not affect schedules that were already inserted from the pattern.
+    `,
+    parameters: {
+      name: z.string().min(1),
+    },
+    implementation: async ({ name }) => {
+      const key = name.trim();
+      let deleted = false;
+      try {
+        deleted = deleteStoredPattern(key);
+      } catch (e) {
+        console.error(`deletePattern failed for "${key}":`, e);
+        return `The pattern was NOT deleted because persisting the change failed: ${String(e)}`;
+      }
+      if (!deleted) {
+        return `No pattern named "${key}" is stored in the library. Check listPatterns for available names.`;
+      }
+      console.log(`deletePattern: deleted "${key}"`);
+      return `Deleted pattern "${key}" from the library.`;
+    },
+  });
+
+  return [runVibeTool, enterScheduleModeTool, executeScheduleTool, getCurrentQueueTool, getConnectedDevicesTool, clearAllTool, setDescriptionTool, getDescriptionTool, savePatternTool, insertScheduleIntoLibraryTool, insertPatternTool, listPatternsTool, deletePatternTool];
 }
 
